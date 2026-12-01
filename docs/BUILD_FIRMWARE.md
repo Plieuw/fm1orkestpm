@@ -118,3 +118,26 @@ Do not call the package firmware-ready until:
    the hall; a key sounds on part 1 (violin); the MASTER pot sets the level;
    SAVE, power off and on, and the settings come back; OCT- + OCT+ held shows
    the countdown and letting go repaints the panel.
+
+## Bluetooth MIDI package (0.7.3, experimental)
+
+Every pre-release has two packages. `fm1-orchestral-<version>.fwsc` is built
+on the stable HAWK revision above. `fm1-orchestral-<version>-ble.fwsc` is
+built on HAWK CHUA's `feature/ble-midi-felucca` branch, pinned at
+70519e97597bd3d6506ced7600d26c5642d323fe, with `FELUCCA_BLE_RUNTIME=1
+FELUCCA_BLE_CENTRAL=3`. `tools/prepare_hawk_runtime.py` accepts either
+revision and nothing else.
+
+- The radio is Off at every boot. CONSOLE page, `PRESETS`: the BLE bank.
+  DEVICE makes the FM-1 a BLE MIDI peripheral (connect from a phone or a
+  computer); HOST scans for one and connects to the device on PEER.
+- BLE notes and controllers arrive as HAWK's MIDI source 3 and play the parts
+  on their channels, as USB and TRS do. Clock, start, continue and stop from
+  every input go through HAWK's timestamped clock queues on this branch; the
+  glue collects them each block, one owner at a time (`midi_clock_owner`).
+- Starting the radio holds the audio briefly (HAWK's FOMA-derived start-up).
+  The panel calls the radio only after its edits, never inside
+  `fm1_engine_pause()`.
+- HAWK's own document (`docs/BLE-MIDI-FELUCCA.md` on that branch) says the
+  RF analog start-up has not been validated on an FM-1. Neither has this
+  package. Keep the stable package at hand; UBOOT recovery is unchanged.

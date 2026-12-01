@@ -38,6 +38,17 @@ jobs:
           done
       - name: Validate HAWK overlay script
         run: python3 -m py_compile tools/prepare_hawk_runtime.py
+      - name: Checkout HAWK's BLE MIDI branch (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: Plieuw/hawk-chua
+          ref: 70519e97597bd3d6506ced7600d26c5642d323fe
+          path: hawk-chua-ble
+      - name: Apply the overlay to the BLE branch too
+        run: |
+          python3 tools/prepare_hawk_runtime.py "$PWD/hawk-chua-ble"
+          grep -q 'orch_hawk_render_q15' hawk-chua-ble/firmware/src/audio.c
+          grep -q 'ble_app_clock_collect' hawk-chua-ble/firmware/src/orchestra/orch_hawk_glue.c
       - name: Checkout pinned stable HAWK runtime
         uses: actions/checkout@v4
         with:
@@ -64,11 +75,23 @@ jobs:
   hawk-target-build:
     runs-on: ubuntu-latest
     container: debian:bookworm-slim
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: ""             # the stable HAWK runtime, no radio
+            hawk_ref: e750df6a2e13490a4f01b84d3f9c553f4612163f
+            ble: "0"
+          - variant: "-ble"         # HAWK's BLE MIDI branch, radio Off at boot
+            hawk_ref: 70519e97597bd3d6506ced7600d26c5642d323fe
+            ble: "1"
     env:
       JIELI_TOOLCHAIN: /opt/jieli/toolchain
       AC79_SDK: /opt/ac79-sdk
-      FELUCCA_VERSION: orch-0.7.2-beta
+      FELUCCA_VERSION: orch-0.7.3-beta${{ matrix.variant }}
       FELUCCA_CPU2: "0"
+      FELUCCA_BLE_RUNTIME: ${{ matrix.ble }}
+      FELUCCA_BLE_CENTRAL: ${{ matrix.ble == '1' && '3' || '' }}
     steps:
       - name: Install build prerequisites
         run: |
@@ -77,11 +100,11 @@ jobs:
             git ca-certificates curl xz-utils python3 python3-pil python3-fonttools \
             gcc libc6-dev clang lld >/dev/null
       - uses: actions/checkout@v4
-      - name: Checkout pinned stable HAWK runtime
+      - name: Checkout pinned HAWK runtime
         uses: actions/checkout@v4
         with:
           repository: Plieuw/hawk-chua
-          ref: e750df6a2e13490a4f01b84d3f9c553f4612163f
+          ref: ${{ matrix.hawk_ref }}
           path: hawk-chua
       - name: Cache JieLi toolchain and AC79 SDK
         id: cache
@@ -116,6 +139,7 @@ jobs:
       - name: Build PI32v2 firmware and validate package
         working-directory: hawk-chua
         run: |
+          [ "$FELUCCA_BLE_CENTRAL" ] || unset FELUCCA_BLE_CENTRAL
           ./build.sh 2>&1 | tee orchestral-target-build.log
           test -s build/felucca.bin
           test -s build/hawk-chua.fwsc
@@ -123,7 +147,7 @@ jobs:
       - name: Upload FM1 firmware package
         uses: actions/upload-artifact@v4
         with:
-          name: fm1-orchestral-0.7.2-beta
+          name: fm1-orchestral-0.7.3-beta${{ matrix.variant }}
           path: |
             hawk-chua/build/felucca.bin
             hawk-chua/build/hawk-chua.fwsc
@@ -145,9 +169,13 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: fm1-orchestral-0.7.2-beta
+          name: fm1-orchestral-0.7.3-beta
           path: pkg
-      - name: Publish the pre-release v0.7.2-beta
+      - uses: actions/download-artifact@v4
+        with:
+          name: fm1-orchestral-0.7.3-beta-ble
+          path: pkg-ble
+      - name: Publish the pre-release v0.7.3-beta
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -156,12 +184,18 @@ jobs:
           cd pkg
           ls -R
           # upload-artifact kept the paths under hawk-chua/: build/..., the log
-          mv build/hawk-chua.fwsc fm1-orchestral-0.7.2-beta.fwsc
+          mv build/hawk-chua.fwsc fm1-orchestral-0.7.3-beta.fwsc
           mv build/felucca.bin felucca.bin
-          sha256sum fm1-orchestral-0.7.2-beta.fwsc felucca.bin > SHA256SUMS
-          gh release delete v0.7.2-beta --repo "$REPO" --yes --cleanup-tag || true
-          gh release create v0.7.2-beta --repo "$REPO" --prerelease \
+          mv ../pkg-ble/build/hawk-chua.fwsc fm1-orchestral-0.7.3-beta-ble.fwsc
+          mv ../pkg-ble/build/felucca.bin felucca-ble.bin
+          mv ../pkg-ble/orchestral-target-build.log orchestral-target-build-ble.log
+          sha256sum fm1-orchestral-0.7.3-beta.fwsc felucca.bin \
+                    fm1-orchestral-0.7.3-beta-ble.fwsc felucca-ble.bin > SHA256SUMS
+          gh release delete v0.7.3-beta --repo "$REPO" --yes --cleanup-tag || true
+          gh release create v0.7.3-beta --repo "$REPO" --prerelease \
             --target "$GITHUB_SHA" \
-            --title "FM1 Orchestral Engine 0.7.2-beta (untested on hardware)" \
-            --notes "Built by CI from ${GITHUB_SHA} on ${GITHUB_REF_NAME}. Host tests pass and the PI32v2 build links; it has NOT been run on an FM-1. Install with HAWK CHUA's tools/fm1_install.py; recovery: OCT- + OCT+ held 5 s enters UBOOT. See docs/BUILD_FIRMWARE.md." \
-            fm1-orchestral-0.7.2-beta.fwsc felucca.bin SHA256SUMS orchestral-target-build.log
+            --title "FM1 Orchestral Engine 0.7.3-beta (untested on hardware)" \
+            --notes "Built by CI from ${GITHUB_SHA} on ${GITHUB_REF_NAME}. Host tests pass and the PI32v2 build links; it has NOT been run on an FM-1. Install with HAWK CHUA's tools/fm1_install.py; recovery: OCT- + OCT+ held 5 s enters UBOOT. See docs/BUILD_FIRMWARE.md. The -ble package adds HAWK CHUA's experimental Bluetooth MIDI (radio Off at every boot; CONSOLE page, PRESETS for the BLE bank); its radio start-up is not validated on an FM-1 either." \
+            fm1-orchestral-0.7.3-beta.fwsc felucca.bin \
+            fm1-orchestral-0.7.3-beta-ble.fwsc felucca-ble.bin \
+            SHA256SUMS orchestral-target-build.log orchestral-target-build-ble.log

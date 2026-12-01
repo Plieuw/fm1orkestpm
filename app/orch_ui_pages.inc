@@ -77,6 +77,33 @@ static void arp_cells(unsigned part)
     }
 }
 
+/* CONSOLE's second bank: Bluetooth MIDI (orch_ble.h) */
+static void ble_cells(void)
+{
+    static const char *const modes[ORCH_BLE_MODES] = { "OFF", "DEVICE", "HOST" };
+    static const char *const states[ORCH_BLE_ST_COUNT] = {
+        "OFF", "ADVERT", "SCAN", "CONNECT", "LINKED", "READY", "ERROR"
+    };
+    const unsigned m = ble_ops->mode() < ORCH_BLE_MODES ? ble_ops->mode() : 0U;
+    const unsigned st = ble_ops->status() < ORCH_BLE_ST_COUNT ? ble_ops->status() : ORCH_BLE_ST_ERROR;
+    cell_text(0, "BLE", modes[m], m * 50U, m != ORCH_BLE_OFF);
+    cell_text(1, "STATUS", states[st], st == ORCH_BLE_ST_READY ? 100U : st * 15U,
+              st == ORCH_BLE_ST_READY);
+    if (m == ORCH_BLE_HOST) {
+        const unsigned n = ble_ops->scan_count();
+        char name[24];
+        int rssi = 0;
+        if (n && ui.ble_peer < n && ble_ops->scan_device(ui.ble_peer, name, &rssi) == 0 && name[0])
+            cell_text(2, "PEER", name, (ui.ble_peer + 1U) * 100U / n, 1);
+        else
+            cell_text(2, "PEER", st == ORCH_BLE_ST_SCANNING ? "..." : "SCAN", 0U, 0);
+    } else {
+        cell_text(2, "PEER", m == ORCH_BLE_DEVICE ? "PHONE" : "-", 0U, 0);
+    }
+    const int linked = st == ORCH_BLE_ST_CONNECTED || st == ORCH_BLE_ST_READY;
+    cell_text(3, "LINK", linked ? "ON" : "OFF", linked ? 100U : 0U, linked);
+}
+
 static void page_knobs(void)
 {
     const struct orch_part *part = orch_part_get(ui.part);
@@ -104,6 +131,7 @@ static void page_knobs(void)
         break;
     }
     case PAGE_GLO:
+        if (ui.glo_bank && ble_ops) { ble_cells(); break; }
         cell_number(0, "RESON", (int)orch_resonance_amount(), 0, 100);
         cell_number(1, "TRANSP", ui.transpose, -24, 24);
         cell_number(2, "TEMPO", (int)ui.tempo, 40, 250);

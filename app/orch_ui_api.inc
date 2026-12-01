@@ -16,6 +16,9 @@ void orch_ui_init(void)
     ui.scene = 0U;
     ui.arp_bank = 0U;
     ui.seq_bank = 0U;
+    ui.glo_bank = 0U;
+    ui.ble_peer = 0U;
+    ui.ble_req = 0U;
     ui.buttons = 0U;
     ui.keys = 0U;
     ui.knob = 0U;
@@ -137,6 +140,8 @@ void orch_ui_handle(const struct fm1_controls *controls)
             if (ui.page == PAGE_FX) ui.fx_bank = (uint8_t)!ui.fx_bank;
             else if (ui.page == PAGE_SEQ)    /* the step, or the pattern */
                 ui.seq_bank = (uint8_t)!ui.seq_bank;
+            else if (ui.page == PAGE_GLO && ble_ops)   /* the hall, or Bluetooth MIDI */
+                ui.glo_bank = (uint8_t)!ui.glo_bank;
             else if (ui.page == PAGE_ARP)    /* the ARP page's five banks */
                 ui.arp_bank = (uint8_t)step_wrap((int)ui.arp_bank, step, (int)ARP_BANKS);
             else step_instrument(step);
@@ -173,6 +178,12 @@ void orch_ui_handle(const struct fm1_controls *controls)
                 else seq_touch_slot(0, delta, 0, 0);              /* the note */
                 break;
             case PAGE_GLO:   /* the orchestra's shared resonance; the scale is on ALGORITHM and SCL */
+                if (ui.glo_bank && ble_ops) {          /* BLE: OFF / DEVICE / HOST */
+                    const unsigned m = ble_ops->mode();
+                    const int to = step_range((int)m, step, 0, ORCH_BLE_MODES - 1);
+                    if ((unsigned)to != m) { ui.ble_req = BLE_REQ_MODE; ui.ble_arg = (uint8_t)to; }
+                    break;
+                }
                 orch_resonance_set_amount((unsigned)clamp_percent(
                     (int)orch_resonance_amount() + pct_delta(delta) * 5));
                 break;
@@ -199,6 +210,7 @@ void orch_ui_handle(const struct fm1_controls *controls)
                 else seq_touch_slot(0, 0, pct_delta(delta) * 5, 0); /* velocity */
                 break;
             case PAGE_GLO:
+                if (ui.glo_bank && ble_ops) break;     /* STATUS only shows */
                 ui.transpose = (int8_t)step_range((int)ui.transpose, delta, -24, 24);
                 break;
             case PAGE_ENV: adsr_edit(0, delta, 0, 0); break;
@@ -220,6 +232,13 @@ void orch_ui_handle(const struct fm1_controls *controls)
                 else seq_touch_slot(0, 0, 0, pct_delta(delta) * 5); /* gate */
                 break;
             case PAGE_GLO:
+                if (ui.glo_bank && ble_ops) {          /* PEER: a device the scan found, or a new scan */
+                    const unsigned n = ble_ops->mode() == ORCH_BLE_HOST ? ble_ops->scan_count() : 0U;
+                    if (ble_ops->mode() != ORCH_BLE_HOST) break;
+                    if (!n || (step < 0 && ui.ble_peer == 0U)) ui.ble_req = BLE_REQ_SCAN;
+                    else ui.ble_peer = (uint8_t)step_range((int)ui.ble_peer, step, 0, (int)n - 1);
+                    break;
+                }
                 apply_tempo((unsigned)step_range((int)ui.tempo, delta * 2, 40, 250));
                 break;
             case PAGE_ENV: adsr_edit(0, 0, pct_delta(delta) * 5, 0); break;
@@ -243,6 +262,11 @@ void orch_ui_handle(const struct fm1_controls *controls)
                 else seq_touch_slot(pct_delta(delta) * 5, 0, 0, 0); /* chance */
                 break;
             case PAGE_GLO:
+                if (ui.glo_bank && ble_ops) {          /* LINK: right connects, left lets go */
+                    if (step < 0) ui.ble_req = BLE_REQ_DISCONNECT;
+                    else if (ble_ops->mode() == ORCH_BLE_HOST) ui.ble_req = BLE_REQ_CONNECT;
+                    break;
+                }
                 /* a scene is recalled as soon as it is chosen, as the PRESETS
                  * encoder did on the 0.3.14 panel; SAVE keeps the result */
                 recall_scene((unsigned)step_wrap((int)ui.scene, step, (int)ORCH_SCENE_COUNT));
@@ -284,6 +308,23 @@ void orch_ui_handle(const struct fm1_controls *controls)
     /* the flash write is the one slow thing a button does: outside the
      * transaction, so the audio keeps running while the sector is written */
     if (ui.save_req) { ui.save_req = 0U; save_state(); }
+
+    /* the radio, outside the transaction too: starting it holds the audio */
+    if (ui.ble_req && ble_ops) {
+        switch (ui.ble_req) {
+        case BLE_REQ_MODE:
+            ble_ops->set_mode(ui.ble_arg);
+            ui.ble_peer = 0U;
+            if (ui.ble_arg == ORCH_BLE_HOST) ble_ops->scan_start();
+            break;
+        case BLE_REQ_SCAN: ui.ble_peer = 0U; ble_ops->scan_start(); break;
+        case BLE_REQ_CONNECT: ble_ops->connect(ui.ble_peer); break;
+        case BLE_REQ_DISCONNECT: ble_ops->disconnect(); break;
+        default: break;
+        }
+        ui.ble_req = 0U;
+        dirty = 1;
+    }
 
     if (dirty) {
         draw_title();

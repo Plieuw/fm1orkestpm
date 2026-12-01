@@ -94,6 +94,14 @@ static uint32_t strip_signature(void)
 static uint32_t page_signature(void)
 {
     uint32_t sig = (uint32_t)ui.page * 0x9E3779B1UL;
+    if (ui.page == PAGE_GLO && ui.glo_bank && ble_ops) {
+        /* the radio moves on its own: a new state or a device found repaints */
+        sig = sig * 31U + 1U + ble_ops->mode();
+        sig = sig * 31U + ble_ops->status();
+        sig = sig * 31U + ble_ops->scan_count();
+        sig = sig * 31U + ui.ble_peer;
+        return sig;
+    }
     switch (ui.page) {
     case PAGE_ARP: {
         const struct orch_perf_config pc = perf_of(ui.part);

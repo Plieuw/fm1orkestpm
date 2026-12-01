@@ -14,6 +14,7 @@
 #include "orch_scenes.h"
 #include "orch_stage.h"
 #include "orch_ui.h"
+#include "orch_ble.h"
 
 static int failures;
 static unsigned fills, blits, leds, flash_writes, flash_erases;
@@ -103,6 +104,63 @@ static void key(unsigned note, int down)
     if (down) feed.keys |= 1UL << bit;
     else feed.keys &= ~(1UL << bit);
     orch_ui_handle(&feed);
+}
+
+/* a radio for the CONSOLE page's second bank: it does what it is told */
+static unsigned fake_mode, fake_status, fake_scans, fake_connects, fake_drops, fake_peer;
+static int fake_set_mode(unsigned m) { fake_mode = m; fake_status = m ? 1U + (m == 2U) : 0U; return 0; }
+static unsigned fake_get_mode(void) { return fake_mode; }
+static unsigned fake_get_status(void) { return fake_status; }
+static int fake_scan(void) { ++fake_scans; return 0; }
+static unsigned fake_count(void) { return fake_scans ? 2U : 0U; }
+static int fake_device(unsigned i, char name[24], int *rssi)
+{
+    const char *n = i ? "LAPTOP" : "KEYS49";
+    unsigned k = 0;
+    while (n[k]) { name[k] = n[k]; ++k; }
+    name[k] = 0;
+    *rssi = -50;
+    return 0;
+}
+static int fake_connect(unsigned i) { ++fake_connects; fake_peer = i; fake_status = 5U; return 0; }
+static void fake_disconnect(void) { ++fake_drops; fake_status = fake_mode ? 2U : 0U; }
+static const struct orch_ble_ops fake_ble = {
+    fake_set_mode, fake_get_mode, fake_get_status, fake_scan, fake_count,
+    fake_device, fake_connect, fake_disconnect
+};
+
+static void test_ble_bank(void)
+{
+    press(B_GLO);
+    const int t0 = (int)orch_ui_transpose();
+    orch_ui_set_ble(NULL);
+    turn(E_KNOB1, 1);                     /* no radio: the knob is still RESON */
+    CHECK(fake_mode == 0U);
+    orch_ui_set_ble(&fake_ble);
+    turn(E_PRESET, 1);                    /* the Bluetooth bank */
+    turn(E_KNOB1, 1);                     /* OFF -> DEVICE */
+    CHECK(fake_mode == ORCH_BLE_DEVICE);
+    turn(E_KNOB2, 3);                     /* STATUS only shows */
+    CHECK((int)orch_ui_transpose() == t0);
+    turn(E_KNOB1, 1);                     /* DEVICE -> HOST, and a scan */
+    CHECK(fake_mode == ORCH_BLE_HOST && fake_scans == 1U);
+    turn(E_KNOB3, 1);                     /* the second device */
+    turn(E_KNOB4, 1);                     /* connect to it */
+    CHECK(fake_connects == 1U && fake_peer == 1U);
+    turn(E_KNOB4, -1);                    /* and let go */
+    CHECK(fake_drops == 1U);
+    turn(E_KNOB1, -2);                    /* one detent a step: HOST -> DEVICE */
+    CHECK(fake_mode == ORCH_BLE_DEVICE);
+    turn(E_KNOB1, -1);
+    CHECK(fake_mode == ORCH_BLE_OFF);
+    orch_ui_set_ble(NULL);                /* the bank is gone with the radio */
+    turn(E_KNOB2, 1);
+    CHECK((int)orch_ui_transpose() == t0 + 1);
+    turn(E_KNOB2, -1);
+    orch_ui_set_ble(&fake_ble);
+    turn(E_PRESET, 1);                    /* back to the hall */
+    orch_ui_set_ble(NULL);
+    press(B_HOME);
 }
 
 int main(void)
@@ -506,6 +564,8 @@ int main(void)
         orch_midi_short_message(stop_cc, 3U);
         orch_render_q23(block, 128U);
     }
+
+    test_ble_bank();
 
     if (failures) {
         printf("orch_ui: %d failure(s)\n", failures);

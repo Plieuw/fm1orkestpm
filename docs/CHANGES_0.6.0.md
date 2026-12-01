@@ -371,3 +371,27 @@ sources beside it).
   The engine still renders bit for bit the same on one core and two (also
   under ThreadSanitizer). Bench: 36..52 ns per voice-sample, 1.2..1.4 % of
   real time on the host.
+
+## 0.7.3: Bluetooth MIDI (experimental package)
+
+- A second firmware package, `-ble`, built on HAWK CHUA's BLE MIDI branch
+  (`feature/ble-midi-felucca`, 70519e9). The stable package is unchanged.
+- **CONSOLE page, second bank** (`PRESETS` turns to it, only when the
+  firmware has a radio): BLE OFF / DEVICE / HOST, STATUS, PEER (HOST: a
+  device the scan found), LINK. The radio is Off at every boot and the mode is
+  not saved, as in HAWK.
+- BLE notes and controllers play the parts on their channels (HAWK's source
+  3). On this branch HAWK moves every input's clock, start, continue and stop
+  to timestamped queues; the glue now collects them each audio block, one
+  source owning the clock at a time, so MIDI clock from USB and TRS still
+  drives the orchestra in the `-ble` build.
+- The panel talks to the radio through `app/orch_ble.h`, a table the glue
+  hands over; without it (the stable package, the browser, the tests) the
+  CONSOLE page keeps one bank. Radio calls happen after the panel's edits,
+  outside `fm1_engine_pause()`, because starting the radio holds the audio.
+- `tools/prepare_hawk_runtime.py` accepts the stable and the BLE revision.
+  CI applies the overlay to both and builds both packages.
+- Tested: `orch_ui` drives a fake radio through the bank (mode steps, the
+  scan, choosing and connecting a peer, letting go, the bank vanishing with
+  the radio). The overlaid BLE firmware compiles with host clang. Nothing has
+  run on an FM-1, and HAWK's radio start-up itself is not yet validated on one.

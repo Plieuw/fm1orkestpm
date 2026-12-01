@@ -8,15 +8,22 @@ orchestral panel (app/orch_ui.c), and keeps HAWK's boot, watchdog, USB/TRS
 MIDI, storage, OTA update entry and UBOOT combination. Run from the orchestral repo:
   python3 tools/prepare_hawk_runtime.py /path/to/hawk-chua
 
-The HAWK checkout must be clean and at the reviewed stable commit. The script
-fails closed if expected upstream anchors have changed.
+The HAWK checkout must be clean and at one of the two reviewed commits: the
+stable one, or the experimental BLE MIDI branch (built with
+FELUCCA_BLE_RUNTIME=1; the radio starts Off and is switched on from the
+CONSOLE page's second bank). The script fails closed if expected upstream
+anchors have changed.
 """
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 
-EXPECTED = "e750df6a2e13490a4f01b84d3f9c553f4612163f"
+EXPECTED = {
+    "e750df6a2e13490a4f01b84d3f9c553f4612163f": "stable",
+    # feature/ble-midi-felucca: BLE MIDI Device / Host, not yet validated on an FM-1
+    "70519e97597bd3d6506ced7600d26c5642d323fe": "ble-midi (experimental)",
+}
 # Compiled as their own units (tools/build.py patch below), not amalgamated into
 # felucca.c: the panel and the engine have static names of their own (ui, text,
 # card, B_FX, ...) that would collide with HAWK's in one translation unit.
@@ -45,8 +52,8 @@ def main() -> None:
     actual = subprocess.check_output(
         ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
     ).strip()
-    if actual != EXPECTED:
-        raise SystemExit(f"wrong HAWK revision: {actual}; expected {EXPECTED}")
+    if actual not in EXPECTED:
+        raise SystemExit(f"wrong HAWK revision: {actual}; expected one of {sorted(EXPECTED)}")
     dirty = subprocess.check_output(
         ["git", "-C", str(root), "status", "--porcelain"], text=True
     ).strip()
@@ -128,7 +135,7 @@ def main() -> None:
     replace_once(main_c, 'draw_text_box(0, 72, 240, &AF_M, "HAWK CHUA FIRMWARE", T_TEXT, 1);',
                          'draw_text_box(0, 72, 240, &AF_M, "FM1 ORCHESTRA FIRMWARE", T_TEXT, 1);')
 
-    print("Prepared HAWK runtime overlay: orchestral engine, panel and glue.")
+    print(f"Prepared HAWK runtime overlay ({EXPECTED[actual]}): orchestral engine, panel and glue.")
     print("Next: ./build.sh in that checkout (JieLi PI32v2 toolchain + AC79 SDK).")
     print("This script does not build, package, flash, or claim device validation.")
 

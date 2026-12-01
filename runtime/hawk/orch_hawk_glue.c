@@ -24,6 +24,17 @@
  */
 #include "orchestra/orch_hawk_bridge.h"
 #include "orchestra/orch_hawk_hw.h"
+#include "orchestra/orch_ble.h"
+
+/* HAWK CHUA's BLE branch (feature/ble-midi-felucca): its realtime bytes from
+ * every input (USB, TRS, BLE) leave midi_in_q for timestamped queues that the
+ * keys block has to collect; channel messages from BLE arrive in midi_in_q
+ * as source 3. On the stable revision none of this exists. */
+#if defined(FELUCCA_BLE_STUB) || defined(FELUCCA_BLE_HW_CHECK) || defined(FELUCCA_BLE_RUNTIME)
+#define ORCH_HAWK_BLE (FELUCCA_BLE_STUB || FELUCCA_BLE_HW_CHECK || FELUCCA_BLE_RUNTIME)
+#else
+#define ORCH_HAWK_BLE 0
+#endif
 
 #define ORCH_KEY_VELOCITY 100u   /* the keys have no velocity (as HAWK's KEY_VEL) */
 #define ORCH_STORE_OBJ (OBJ_USER0 + 0u)
@@ -55,7 +66,6 @@ static void orch_hawk_keys_block(void)
         orch_hawk_reset_notes();
         RING_PUBLISH();
         midi_in_overflow = 0;
-        return;
     }
     while (mi_r != mi_w) {
         uint32_t pkt = midi_in_q[mi_r % MQ], src = midi_in_source[mi_r % MQ];
@@ -68,7 +78,43 @@ static void orch_hawk_keys_block(void)
         orch_hawk_midi_message((uint8_t)status, (uint8_t)((pkt >> 16) & 0x7Fu),
                                (uint8_t)((pkt >> 24) & 0x7Fu));
     }
+#if ORCH_HAWK_BLE
+    {   /* the clock, start, continue and stop of this block, in time order,
+         * from one owner at a time (HAWK's midi_clock_owner: the first
+         * source that ticks keeps the clock until it is quiet 0.5 s) */
+        ble_clock_due_t ev[BLE_CLOCK_MAX_BLOCK_EVENTS];
+        uint32_t n = ble_app_clock_collect(audio_sample_clock, CTL, ev,
+                                           BLE_CLOCK_MAX_BLOCK_EVENTS), i;
+        for (i = 0; i < n; i++) {
+            if ((ev[i].source == 2u && !sys.midi_trs) || (ev[i].source == 1u && !(sys.midi_usb & 1u)))
+                continue;
+            if (midi_clock_event_accept(&midi_clock_owner, ev[i].source, ev[i].status,
+                                        ev[i].sample, 22050u))
+                orch_hawk_midi_message(ev[i].status, 0u, 0u);
+        }
+        audio_sample_clock += CTL;
+    }
+#endif
 }
+
+#if FELUCCA_BLE_RUNTIME
+/* --- Bluetooth MIDI for the panel (CONSOLE, second bank; orch_ble.h) --------- */
+static int orch_ble_set_mode(unsigned m) { return ble_app_set_mode((uint8_t)m); }
+static unsigned orch_ble_mode(void) { return ble_app_mode(); }
+static unsigned orch_ble_status(void) { return ble_app_status(); }
+static int orch_ble_scan(void) { return ble_app_scan_start(); }
+static unsigned orch_ble_count(void) { return ble_app_scan_count(); }
+static int orch_ble_device(unsigned i, char name[24], int *rssi)
+{
+    return ble_app_scan_device((uint8_t)i, name, rssi);
+}
+static int orch_ble_connect(unsigned i) { return ble_app_connect((uint8_t)i); }
+static void orch_ble_disconnect(void) { ble_app_disconnect(); }
+static const struct orch_ble_ops orch_ble = {
+    orch_ble_set_mode, orch_ble_mode, orch_ble_status, orch_ble_scan,
+    orch_ble_count, orch_ble_device, orch_ble_connect, orch_ble_disconnect
+};
+#endif
 
 /* --- what the panel needs ------------------------------------------------- */
 
@@ -175,6 +221,13 @@ static void orch_hawk_main_frame(void)
     if (!second_core_given) {          /* the core was started before the main loop */
         second_core_given = 1;
         orch_hawk_set_second_core(orch_c1_run, orch_c1_wait);
+    }
+#endif
+#if FELUCCA_BLE_RUNTIME
+    static uint8_t ble_given;
+    if (!ble_given) {                  /* the panel's CONSOLE page gets a Bluetooth bank */
+        ble_given = 1;
+        orch_ui_set_ble(&orch_ble);
     }
 #endif
     static uint8_t countdown_had_screen;

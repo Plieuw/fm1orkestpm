@@ -40,6 +40,7 @@
 #include "orch_performance.h"
 #include "orch_resonance.h"
 #include "orch_scenes.h"
+#include "orch_ble.h"
 #include "orch_stage.h"
 #include "orch_ui.h"
 
@@ -120,6 +121,12 @@ struct save_record {
     uint32_t res_check;
 };
 
+/* the radio, when the firmware has one (orch_ble.h) */
+static const struct orch_ble_ops *ble_ops;
+enum { BLE_REQ_NONE = 0, BLE_REQ_MODE, BLE_REQ_SCAN, BLE_REQ_CONNECT, BLE_REQ_DISCONNECT };
+
+void orch_ui_set_ble(const struct orch_ble_ops *ops) { ble_ops = ops; }
+
 #define MASTER_MAX_Q23 (4UL << 23)   /* +12 dB at the top of the knob */
 volatile uint32_t orch_ui_master_q23 = UNITY_Q23;
 
@@ -129,6 +136,9 @@ static struct {
     uint8_t save_req;                 /* SAVE pressed: written after the edits */
     uint8_t arp_bank;                 /* which four ARP settings the knobs hold */
     uint8_t seq_bank;                 /* SEQUENCE: 0 the step, 1 the pattern */
+    uint8_t glo_bank;                 /* CONSOLE: 0 the hall, 1 Bluetooth MIDI */
+    uint8_t ble_peer;                 /* HOST: the scanned device the PEER knob shows */
+    uint8_t ble_req, ble_arg;         /* a radio action, done after the edits */
     int8_t transpose;
     uint16_t tempo;
     uint32_t buttons, keys;
