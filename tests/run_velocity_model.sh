@@ -9,7 +9,7 @@ CORE=${FM1_CORE:-"$ROOT/../fm1-core"}
 OUT=${TMPDIR:-/tmp}/fm1orkestpm-velocity
 mkdir -p "$OUT"
 ${CC:-cc} -std=c11 -O2 -DFM1_HOST_TEST -I"$CORE/include" -I"$ROOT/app" "$ROOT/tests/velocity_model.c" \
-    "$ROOT/app/orch_cc.c" "$ROOT/app/orch_fx.c" "$ROOT/app/orch_engine.c" "$ROOT/app/orch_adaptive.c" \
+    "$ROOT/app/orch_gesture.c" "$ROOT/app/orch_cc.c" "$ROOT/app/orch_fx.c" "$ROOT/app/orch_engine.c" "$ROOT/app/orch_adaptive.c" \
     "$ROOT/app/orch_divisi.c" "$ROOT/app/orch_part.c" "$ROOT/app/orch_stage.c" \
     "$ROOT/app/orch_performance.c" "$ROOT/app/orch_resonance.c" -lm -o "$OUT/velocity_model"
 "$OUT/velocity_model" > "$ROOT/tests/velocity_model.txt"

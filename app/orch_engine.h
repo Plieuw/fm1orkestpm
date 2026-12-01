@@ -87,6 +87,13 @@ uint32_t orch_test_loop_gain_per_sample_q23(unsigned trip_gain_q15, unsigned sam
 int32_t orch_test_expression_q15(void);
 unsigned orch_test_seq_adapt_note(unsigned part, unsigned note);
 unsigned orch_test_seq_phrase_arc_velocity(unsigned velocity, unsigned position);
+/* the first sounding voice of a part, for the gesture tests */
+struct orch_test_voice {
+    uint32_t len_q16, target_q16, read_q16;   /* glided pitch, its goal, the read */
+    int32_t tran, rad, vib_amt;
+    uint16_t strike_left;
+};
+int orch_test_voice(unsigned part, struct orch_test_voice *out);
 #endif
 const struct orch_intent *orch_last_intent(unsigned part);
 

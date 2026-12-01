@@ -247,3 +247,13 @@ mixes themselves move along 20 ms lines (`mix_glide`).
 | 0.7.0, the hall in 32-bit | 19.7 | 386 M | hall 97 M → 68 M |
 
 CINEMA went from 40.9 to 24.9 ns, and AMBIENT from 52.4 to 34.7 ns.
+
+## Note (0.7.2): followers that run once a chunk
+
+What moves slowly (vibrato depth and warm-up, its per-cycle jitter, the
+brass scoop, the glide's S-curve) runs in `voice_control`, once per chunk,
+with the chunk's length `n`. A follower written as `x += (t - x) * n / tc`
+stalls when `n` is small: with one sample a block, any gap under `tc` gives
+a step of zero. Use `approach(x, t, n, tc)`, which always moves at least
+one unit. The attack noise (per sample, in `voice_sample`) is kept ×256 for
+the same reason.

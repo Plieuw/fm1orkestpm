@@ -189,7 +189,7 @@ int main(void)
     turn(E_KNOB2, -1);
     CHECK(orch_part_get(2)->articulation == ORCH_ART_AUTO);
     turn(E_KNOB2, -1);
-    CHECK(orch_part_get(2)->articulation == ORCH_ART_COL_LEGNO);
+    CHECK(orch_part_get(2)->articulation == ORCH_ART_TREMOLO);
     turn(E_KNOB2, 1);
 
     /* ENV opens the part's envelope: four knobs, A D S R */

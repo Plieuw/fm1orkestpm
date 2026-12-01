@@ -17,6 +17,7 @@
 #include "orch_resonance.h"
 #include "orch_cc.h"
 #include "orch_fx.h"
+#include "orch_gesture.h"
 
 #ifndef FM1_AUDIO_DATA
 #define FM1_AUDIO_DATA __attribute__((section(".pool")))
@@ -51,8 +52,9 @@ typedef struct {
     uint16_t body_len, body_write;
     int32_t body_lp;
     uint32_t excite_phase, excite_inc;
-    uint32_t len_q16, len_target_q16, len_step;
-    uint32_t glide_left;
+    uint32_t len_q16, len_target_q16;
+    /* a connected note's travel: an S-curve over glide_total samples */
+    uint32_t glide_from_q16, glide_total, glide_pos;
     uint32_t age, note_id;
     uint32_t legato_transition_left, legato_transition_total;
     uint32_t legato_transition_step_q16;
@@ -72,13 +74,33 @@ typedef struct {
     uint32_t expr_phase, expr_inc;
     int32_t expr_q15;
     uint16_t expr_depth;
-    uint16_t vib_phase, vib_inc;
     uint32_t lfo_phase, lfo_inc, lfo_delay_left, lfo_fade_frames, lfo_fade_gain;
     uint32_t lfo_hold;
     int16_t lfo_value;
     uint8_t lfo_depth;
-    uint32_t vib_depth, vib_depth_max, vib_ramp;
-    uint32_t vib_delay;
+    /* vibrato (orch_gesture.c): a sine with a straight start, warming up,
+     * growing over the note, a little different every cycle */
+    uint32_t vib_phase, vib_inc;      /* Q32 turns */
+    uint32_t vib_delay;               /* samples of straight tone left */
+    int32_t vib_amt;                  /* depth now, Q15 of vib_max */
+    int32_t vib_max_q8;               /* +- cents x 256 at full depth */
+    int32_t vib_warm, vib_grow, vib_grow_step;   /* Q15 */
+    int32_t jit_r, jit_rt, jit_d, jit_dt;        /* Q14, 16384 = as set */
+    int32_t vib_prev, vib_gain_q15;   /* last sine; the amplitude part */
+    uint8_t vib_am;                   /* +- % amplitude vibrato */
+    /* tremolo (the TREMOLO articulation): bow strokes, a roll, flutter */
+    uint8_t trem, strike_vel;
+    int8_t trem_sign;
+    uint32_t trem_phase, trem_inc;
+    uint16_t strike_len;
+    /* the attack's noise: amount (Q15 of the reference level), its decay,
+     * its band (two one-pole low-passes) and the sample heard */
+    int32_t tran, tran_lp, tran_bp, rad;
+    uint32_t tran_rng;                /* its own noise: the voice's rng stays the player's */
+    uint16_t tran_decay, tran_q15;
+    int16_t band_hi, band_lo;
+    uint8_t tran_into;                /* x256 of it into the string or bore */
+    int32_t scoop_q8;                 /* cents x 256 flat, settling (brass) */
     uint32_t stroke_left;
     uint32_t attack_left, decay_left, release_frames;
     uint8_t env_stage, auto_release;
@@ -107,6 +129,7 @@ typedef struct {
     struct orch_divisi_plan plan;
     uint32_t next_id;
     uint32_t last_len_q16;
+    uint8_t last_note;
     struct orch_intent intent;
 } part_runtime_t;
 
@@ -271,6 +294,15 @@ static int32_t noise_v(uint32_t *state)
     *state = x;
     return (int16_t)(x >> 16);
 }
+/* x moved towards target by n/tc of the way, at least one unit: a plain
+ * divide stops short when the block is small (one sample at a time left
+ * the vibrato's warm-up at 0.75 and its rate at 5 Hz for ever) */
+static int32_t approach(int32_t x, int32_t target, unsigned n, int32_t tc)
+{
+    const int32_t d = ((target - x) * (int32_t)n) / tc;
+    if (d) return x + d;
+    return target > x ? x + 1 : (target < x ? x - 1 : x);
+}
 /* Semitone ratio table from A, Q16. */
 static const uint32_t RATIO_A[12] = {
     65536U, 69433U, 73562U, 77936U, 82570U, 87480U,
@@ -364,6 +396,8 @@ static void artic_profile(unsigned artic, unsigned family, struct artic_profile 
     case ORCH_ART_COL_LEGNO:
         p->excite = EXC_STRIKE; p->pluck = 1U; p->release_ms = 140U;
         p->accent = 255U; p->damp = 2U; break;
+    case ORCH_ART_TREMOLO:    /* bowed tremolo, roll, flutter or trillo (orch_gesture.c) */
+        p->attack_ms = 10U; p->accent = 60U; break;
     case ORCH_ART_AUTO:
     default: break;
     }
@@ -673,7 +707,10 @@ static void voice_start(unsigned part, unsigned note, unsigned velocity,
         v->level_update_count = 0U;
     }
     v->active = 1U;
-    v->gate = (prof.pluck || excite == EXC_STRIKE) ? 0U : 1U;
+    /* a struck or plucked note rings with its gate already closed, unless it
+     * is rolled (TREMOLO): then the roll goes on while the key is held */
+    const int rolled = in->articulation == ORCH_ART_TREMOLO && (prof.pluck || excite == EXC_STRIKE);
+    v->gate = (prof.pluck || excite == EXC_STRIKE) && !rolled ? 0U : 1U;
     v->releasing = 0U;
     v->struck = 0U;
     if (!legato_reuse) v->excite_follow = 0;
@@ -682,7 +719,7 @@ static void voice_start(unsigned part, unsigned note, unsigned velocity,
     v->expr_q15 = 0;
     v->expr_depth = 0U;
     v->env_stage = 1U;
-    v->auto_release = (uint8_t)(prof.pluck || excite == EXC_STRIKE);
+    v->auto_release = (uint8_t)((prof.pluck || excite == EXC_STRIKE) && !rolled);
     /* A connected bow/breath change is blended in over a short window.
      * Keep the resonator ringing; soften only the new excitation edge. */
     if (legato_reuse) {
@@ -714,23 +751,25 @@ static void voice_start(unsigned part, unsigned note, unsigned velocity,
     if (target > line_max_q16) target = line_max_q16;
 
     uint32_t start = target;
-    v->glide_left = 0U;
+    v->glide_total = 0U;
+    v->glide_pos = 0U;
     if (legato_reuse) start = v->len_q16;
     if (in->connected && in->glide_ms && runtime[part].last_len_q16) {
+        /* how long it travels: the interval, the instrument's way of
+         * moving, a section or a soloist (orch_gesture_glide) */
         if (!legato_reuse) start = runtime[part].last_len_q16;
-        v->glide_left = ((uint32_t)in->glide_ms * ORCH_SAMPLE_RATE) / 1000U;
+        const int iv = (int)note - (int)runtime[part].last_note;
+        v->glide_total = orch_gesture_glide(instrument,
+            in->articulation == ORCH_ART_PORTAMENTO, (unsigned)(iv < 0 ? -iv : iv),
+            in->density > 1U, rng >> 24, cfg ? cfg->adaptive.ioi_avg : 0U);
     }
     if (start > line_max_q16) start = line_max_q16;   /* a glide from below the line */
     v->len_q16 = start;
+    v->glide_from_q16 = start;
     v->len_target_q16 = target;
-    if (v->glide_left) {
-        v->len_step = (start > target ? (start - target) : (target - start)) / v->glide_left;
-        if (!v->len_step) v->len_step = 1U;
-        if (start > target) v->len_step = (uint32_t)(0U - v->len_step);
-    } else {
-        v->len_step = 0U;
-    }
+    if (start == target) v->glide_total = 0U;
     runtime[part].last_len_q16 = target;
+    runtime[part].last_note = (uint8_t)note;
 
     /* section place: a few cents, per player slot (positive = sharper, so a
      * shorter loop) */
@@ -892,17 +931,75 @@ static void voice_start(unsigned part, unsigned note, unsigned velocity,
         v->lfo_value = 0;
     }
 
-    /* vibrato: a rate per player, depth from the intent, delayed onset */
+    /* vibrato, tremolo and the attack's noise (orch_gesture.c) */
+    const struct orch_gesture *ge = orch_gesture(instrument);
     {
-        static const uint16_t RATE[ORCH_DIVISI_MAX] = { 8U, 7U, 9U, 8U };
-        v->vib_inc = RATE[player % ORCH_DIVISI_MAX];
-        v->vib_phase = (uint16_t)(rng & 0xFFFFU);
-        const uint32_t cents = (uint32_t)(((uint64_t)ip->vibrato_cents * in->vib_intent) >> 16);
-        v->vib_depth_max = (uint32_t)(((uint64_t)v->len_target_q16 * cents * 38U) >> 16);
-        v->vib_depth = 0U;
-        v->vib_ramp = v->vib_depth_max / ((350U * ORCH_SAMPLE_RATE) / 1000U);
-        if (!v->vib_ramp && v->vib_depth_max) v->vib_ramp = 1U;
-        v->vib_delay = (uint32_t)((in->phrase_start ? 180U : 120U) * ORCH_SAMPLE_RATE / 1000U);
+        const uint32_t ioi = cfg ? cfg->adaptive.ioi_avg : 0U;
+        /* every player's hand its own rate, +-3 % */
+        v->vib_inc = (uint32_t)(((uint64_t)ge->vib_inc * (1013U + ((rng >> 8) & 63U))) >> 10);
+        v->vib_phase = 0x80000000U;   /* the first move is upward (Horii) */
+        v->vib_prev = 0;
+        /* depth: the measured extent, with the bow / breath (velocity),
+         * the phrase's wish (vib_intent) and the register (+8 % an octave
+         * above C3, cello / bass studies), rate +4 % an octave */
+        const unsigned oct = note > 48U ? ((note - 48U) / 12U > 3U ? 3U : (note - 48U) / 12U) : 0U;
+        int32_t depth = (int32_t)ge->vib_cents * 256;
+        depth = (int32_t)(((int64_t)depth * (36045 + (int32_t)velocity * 232)) >> 16);  /* 0.55..1.0 */
+        depth = (int32_t)(((int64_t)depth * (int32_t)in->vib_intent) >> 16);
+        depth += depth * (int32_t)oct * 8 / 100;
+        v->vib_max_q8 = depth;
+        v->vib_inc += v->vib_inc / 25U * oct;
+        v->vib_am = ge->vib_am;
+        v->vib_gain_q15 = 32767;
+        /* the straight tone first: 0.22 of the time between notes, 40..180
+         * ms, each note a little different (Himalia v1.37) */
+        uint32_t delay = ioi ? (ioi * 22U) / 100U : (uint32_t)(120U * ORCH_SAMPLE_RATE / 1000U);
+        if (delay < 40U * ORCH_SAMPLE_RATE / 1000U) delay = 40U * ORCH_SAMPLE_RATE / 1000U;
+        if (delay > 180U * ORCH_SAMPLE_RATE / 1000U) delay = 180U * ORCH_SAMPLE_RATE / 1000U;
+        delay = delay * (77U + ((rng >> 16) & 63U)) / 100U;            /* x0.77..1.4 */
+        if (in->phrase_start) delay += delay / 2U;
+        v->vib_delay = legato_reuse ? delay / 2U : delay;
+        v->vib_amt = legato_reuse ? v->vib_amt / 2 : 0;
+        v->vib_warm = 24576;                                           /* slower, narrower at first */
+        /* it grows over the note: 1.1 x the time between notes, 0.3..1.4 s */
+        uint32_t grow = ioi ? ioi + ioi / 10U : ORCH_SAMPLE_RATE;
+        if (grow < 3U * ORCH_SAMPLE_RATE / 10U) grow = 3U * ORCH_SAMPLE_RATE / 10U;
+        if (grow > 14U * ORCH_SAMPLE_RATE / 10U) grow = 14U * ORCH_SAMPLE_RATE / 10U;
+        v->vib_grow = 0;
+        v->vib_grow_step = (int32_t)(32768U / grow) + 1;
+        v->jit_r = v->jit_rt = v->jit_d = v->jit_dt = 16384;
+    }
+    /* tremolo: only when the articulation asks for it; louder is faster */
+    v->trem = in->articulation == ORCH_ART_TREMOLO ? ge->trem : (uint8_t)TREM_NONE;
+    v->trem_inc = (uint32_t)(((uint64_t)ge->trem_inc * (54000U + velocity * 180U)) >> 16);
+    if (v->trem == TREM_ROLL && note < 60U)                /* low drums, long bars: slower */
+        v->trem_inc -= v->trem_inc / 4U * (60U - note) / 24U;
+    v->trem_phase = 0U;
+    v->trem_sign = 1;
+    /* the attack's noise: the instrument's, by the articulation, with the
+     * dynamics (0.28 + 0.42 v, Himalia v1.60), every attack its own */
+    {
+        int32_t hi, lo;
+        unsigned band = ge->band;
+        uint32_t amount = ge->tran_q15, decay = ge->tran_decay;
+        if (prof.pluck && family == ORCH_FAM_STRINGS) {    /* pizzicato snap, col legno click */
+            band = BAND_BRIGHT; amount = 6537U; decay = 65165U;
+        }
+        amount = amount * orch_gesture_artic_q8(in->articulation) / 256U;
+        amount = amount * (4700U + velocity * 55U) / 10000U;        /* 0.47..1.17, 1.0 at 96 */
+        amount = amount * (217U + ((rng >> 4) & 127U) * 77U / 127U) / 256U;   /* x0.85..1.15 */
+        if (legato_reuse) amount /= 5U;                    /* a finger or key change, not an attack */
+        orch_gesture_band(band, &hi, &lo);
+        v->band_hi = (int16_t)hi;
+        v->band_lo = (int16_t)lo;
+        v->tran_q15 = (uint16_t)(amount > 32767U ? 32767U : amount);
+        v->tran = (int32_t)v->tran_q15 << 8;   /* x256: a slow decay keeps its shape */
+        v->tran_rng = rng | 1U;
+        v->tran_decay = (uint16_t)decay;
+        v->tran_lp = v->tran_bp = 0;
+        v->tran_into = excite == EXC_STRIKE ? 0U : 64U;
+        /* brass starts a little flat: the lips find the note */
+        v->scoop_q8 = (!legato_reuse && family == ORCH_FAM_BRASS) ? (int32_t)ge->scoop * 256 : 0;
     }
 
     if (!legato_reuse) {
@@ -959,6 +1056,8 @@ static void voice_start(unsigned part, unsigned note, unsigned velocity,
             v->delay[n] = (int16_t)clamp16((noise16() * amp) >> 8);
         if (v->strike_left > 512U) v->strike_left = 512U;
     }
+    v->strike_len = v->strike_left ? v->strike_left : 512U;
+    v->strike_vel = (uint8_t)velocity;
     (void)v->channel;
 }
 
@@ -1224,6 +1323,8 @@ static void engine_note_off_part(unsigned part, unsigned note, unsigned sustain_
         }
         v->gate = 0U;
         if (!sustain_on) v->releasing = 1U;
+        /* the bow leaving the string: a faint scratch (Himalia v1.60) */
+        if (v->excite == EXC_BOW) v->tran += (int32_t)(v->tran_q15 / 8U) << 8;
     }
     if (!sustain_on) part_note_remove_id(part, id);
 }
@@ -1829,18 +1930,29 @@ static void voice_control(voice_t *v, unsigned n)
     const struct orch_lfo *lfo = cfg ? &cfg->lfo : 0;
     const unsigned lfo_destinations = lfo ? lfo->destinations : 0U;
 
-    /* the glide, n samples on */
-    uint32_t len = v->len_q16;
-    if (v->glide_left) {
-        const uint32_t k = v->glide_left < n ? v->glide_left : n;
-        if (v->len_step & 0x80000000U) {
-            const uint32_t step = (0U - v->len_step) * k;
-            v->len_q16 = v->len_q16 > step + 16U ? v->len_q16 - step : 16U;
+    /* the glide, n samples on: an S-curve (smoothstep), as measured
+     * portamenti and shifts are (Himalia v1.60), not a straight line */
+    const int sliding = v->glide_total != 0U;
+    if (v->glide_total) {
+        v->glide_pos += n;
+        if (v->glide_pos >= v->glide_total) {
+            v->glide_total = 0U;
+            v->len_q16 = v->len_target_q16;
         } else {
-            v->len_q16 += v->len_step * k;
+            const uint32_t u = (v->glide_pos << 16) / v->glide_total;        /* Q16 */
+            const uint32_t sq = (u * u) >> 16;
+            const uint32_t sc = (uint32_t)(((uint64_t)sq * (196608U - 2U * u)) >> 16);
+            const int32_t diff = (int32_t)(v->len_target_q16 - v->glide_from_q16);
+            v->len_q16 = (uint32_t)((int32_t)v->glide_from_q16 +
+                                    (int32_t)(((int64_t)diff * sc) >> 16));
         }
-        v->glide_left -= k;
-        len = v->len_q16;
+    }
+    uint32_t len = v->len_q16;
+    /* brass: the attack starts a few cents flat and settles in ~25 ms */
+    if (v->scoop_q8) {
+        len += (uint32_t)(((uint64_t)len * (uint32_t)v->scoop_q8 * 38U) >> 24);
+        v->scoop_q8 = approach(v->scoop_q8, 0, n, 1102);
+        if (v->scoop_q8 < 32) v->scoop_q8 = 0;
     }
     /* pitch bend (orch_cc.c): the loop's length by the part's ratio */
     if (orch_cc_bend_q16[v->part] != 65536) {
@@ -1902,21 +2014,50 @@ static void voice_control(voice_t *v, unsigned n)
         }
     }
 
-    /* vibrato: delayed, then growing; a triangle on the loop length */
-    if (v->vib_depth_max) {
+    /* vibrato (orch_gesture.c, after Himalia v1.61): a straight tone
+     * first, then a sine that warms up (slower and narrower at first), grows
+     * over the note, changes a little every cycle (rate +-4 %, width +-15 %),
+     * sits a few cents flat, and rests while the finger travels */
+    if (v->vib_max_q8 || v->vib_am) {
         if (v->vib_delay) {
             v->vib_delay = v->vib_delay > n ? v->vib_delay - n : 0U;
         } else {
-            v->vib_phase = (uint16_t)(v->vib_phase + v->vib_inc * n);
-            if (v->vib_depth < v->vib_depth_max) {
-                v->vib_depth += v->vib_ramp * n;
-                if (v->vib_depth > v->vib_depth_max) v->vib_depth = v->vib_depth_max;
-            }
+            v->vib_warm = approach(v->vib_warm, 32768, n, 22050);          /* ~0.5 s */
+            v->vib_grow += v->vib_grow_step * (int32_t)n;
+            if (v->vib_grow > 32768) v->vib_grow = 32768;
+            const uint32_t inc = (uint32_t)(((uint64_t)v->vib_inc * (uint32_t)v->jit_r *
+                                             (uint32_t)v->vib_warm) >> 29);
+            v->vib_phase += inc * n;
         }
-        const int32_t tri = (int32_t)(v->vib_phase >> 7) - 256; /* -256..255 */
-        const int32_t delta = (tri * (int32_t)v->vib_depth) >> 8;
-        const int32_t modulated = (int32_t)len + delta;
-        if (modulated > 16) len = (uint32_t)modulated;
+        const int32_t sn = lfo_wave_value(ORCH_LFO_SINE, v->vib_phase, &v->lfo_hold);
+        if (sn >= 0 && v->vib_prev < 0) {       /* a new cycle: a new hand */
+            v->jit_rt = 16384 + noise_v(&v->rng) * 655 / 32768;        /* +-4 % */
+            v->jit_dt = 16384 + noise_v(&v->rng) * 2458 / 32768;       /* +-15 % */
+        }
+        v->vib_prev = sn;
+        v->jit_r = approach(v->jit_r, v->jit_rt, n, 2500);
+        v->jit_d = approach(v->jit_d, v->jit_dt, n, 2500);
+        int32_t want = 0;
+        if (!v->vib_delay && (v->gate || v->env > (ORCH_ENV_MAX / 20))) {
+            want = v->jit_d << 1;                                         /* Q15 */
+            want = (want * (13107 + ((19661 * v->vib_warm) >> 15))) >> 15;  /* 0.4 + 0.6 warm */
+            want = (want * (16384 + (v->vib_grow >> 1))) >> 15;          /* 0.5 + 0.5 grow */
+            if (sliding) want = (want * 4915) >> 15;                      /* x0.15 on a shift */
+        }
+        v->vib_amt = approach(v->vib_amt, want, n, 14000);              /* ~0.3 s */
+        if (v->vib_max_q8) {
+            /* the shape: sine + a touch of its second harmonic + 0.15
+             * (a longer loop is lower: the centre ~2-5 cents flat) */
+            const int32_t cs = lfo_wave_value(ORCH_LFO_SINE, v->vib_phase + 0x40000000U, &v->lfo_hold);
+            const int32_t shape = sn + ((((sn * cs) >> 15) * 7864) >> 15) + 4915;
+            const int32_t cents_q8 = (int32_t)(((int64_t)v->vib_max_q8 * v->vib_amt) >> 15);
+            const int32_t delta = (int32_t)(((int64_t)len * cents_q8 * 38 * shape) >> 39);
+            const int32_t modulated = (int32_t)len + delta;
+            if (modulated > 16) len = (uint32_t)modulated;
+        }
+        /* the amplitude part (flute, voices, the vibraphone's motor) */
+        v->vib_gain_q15 = 32767 - (int32_t)(((int64_t)v->vib_am * 328 * v->vib_amt >> 15) *
+                                            (32767 - sn) >> 16);
     }
 
     /* the excitation's strength: the envelope, the phrase expression, the
@@ -1940,7 +2081,55 @@ static void voice_control(voice_t *v, unsigned n)
         excitation_gain_q15 = (excitation_gain_q15 * blend) >> 15;
         v->legato_transition_left = left > n ? left - n : 0U;
     }
+    /* tremolo: the bow changing direction 11-17 times a second, a roll
+     * restruck, the tongue fluttering, a pulsed voice (orch_gesture.c) */
+    if (v->trem && v->gate) {
+        const uint32_t before = v->trem_phase;
+        v->trem_phase += v->trem_inc * n;
+        const int wrapped = v->trem_phase < before;
+        int32_t g = 32767;
+        switch (v->trem) {
+        case TREM_BOW: {
+            /* a clipped triangle: the bow stops only briefly at each turn */
+            int32_t tri = (int32_t)(v->trem_phase >> 15) - 65536;    /* -65536..65535 */
+            tri = (tri < 0 ? -tri : tri) * 2 - 65536;                /* triangle */
+            tri *= 3;
+            if (tri > 65535) tri = 65535;
+            if (tri < -65536) tri = -65536;
+            const int8_t sign = tri >= 0 ? 1 : -1;
+            if (sign != v->trem_sign) {                              /* the bow turns */
+                v->trem_sign = sign;
+                v->tran += (int32_t)(v->tran_q15 / 3U) << 8;
+            }
+            g = 8192 + (int32_t)(((uint32_t)(tri < 0 ? -tri : tri) * 24575U) >> 16);
+            break;
+        }
+        case TREM_ROLL:
+            if (wrapped) {                                            /* the other hand */
+                v->strike_left = v->strike_len;
+                v->strike_vel = (uint8_t)((v->velocity * (v->trem_sign > 0 ? 108U : 94U)) / 100U);
+                v->trem_sign = (int8_t)-v->trem_sign;
+                v->tran += (int32_t)(v->tran_q15 / 2U) << 8;
+            }
+            break;
+        case TREM_FLUTTER:
+        case TREM_TRILLO: {
+            const int32_t c = lfo_wave_value(ORCH_LFO_SINE, v->trem_phase, &v->lfo_hold);
+            const int32_t floor_q15 = v->trem == TREM_FLUTTER ? 11469 : 14746;  /* 0.35 / 0.45 */
+            g = floor_q15 + (int32_t)(((int64_t)(32767 - floor_q15) * (c + 32767)) >> 16);
+            if (wrapped && v->trem == TREM_FLUTTER) v->tran += (int32_t)(v->tran_q15 / 6U) << 8;
+            break;
+        }
+        default: break;
+        }
+        excitation_gain_q15 = (excitation_gain_q15 * g) >> 15;
+    }
     v->c_exc_gain = excitation_gain_q15;
+    /* the jet, lip or voice runs at the loop's pitch as it is now, so it
+     * follows the vibrato, the glide and the bend (until 0.7.2 it stayed at
+     * the note's pitch and fought them) */
+    if (v->excite == EXC_BREATH || v->excite == EXC_LIP || v->excite == EXC_VOICE)
+        v->excite_inc = div_pow2(INST_PROFILE[v->instrument].half_period ? 47U : 48U, len);
 
     /* Loop damping as a first-order FIR, y = x - b (x - x[-1]): DC passes
      * whole, Nyquist at 1 - 2b, and its delay at low frequencies is b
@@ -1979,6 +2168,7 @@ static void voice_control(voice_t *v, unsigned n)
         int32_t g = (int32_t)v->level_gain_q15;
         g = (g * (32767 + v->expr_q15)) >> 15;
         g = (g * tremolo_q15) >> 15;
+        g = (g * v->vib_gain_q15) >> 15;                 /* amplitude vibrato */
         const int32_t to = g << 8;
         if (!v->c_amp) v->c_amp = to;
         v->c_amp_step = (to - v->c_amp) / (int32_t)n;
@@ -2030,7 +2220,7 @@ static int32_t voice_sample(voice_t *v)
          * 13.6 M, marimba C6 6.8 M, a cello 3-4 M). The burst scales with the
          * loop's length as the bow force does (bow_gain, 400 samples = 1.0,
          * at least 0.25). */
-        const int32_t burst = (noise_v(&v->rng) * (int32_t)v->velocity) >> 8;
+        const int32_t burst = (noise_v(&v->rng) * (int32_t)v->strike_vel) >> 8;
         const int32_t scaled = v->bow_gain < 256U ? (burst * (int32_t)v->bow_gain) >> 8 : burst;
         loop += ((scaled >> 1) * excitation_gain_q15) >> 15;
     }
@@ -2103,6 +2293,33 @@ static int32_t voice_sample(voice_t *v)
         default:
             break;
         }
+    }
+    /* the attack's noise (orch_gesture.c): a share into the string or bore,
+     * the rest heard directly, band-passed, as rosin, breath, a reed's
+     * edge or a mallet's contact; the reference level is a note's at
+     * velocity 100 (level_compensation_gain's 5000) */
+    if (v->tran > (4 << 8)) {
+        v->tran_rng = v->tran_rng * 1664525U + 1013904223U;
+        const int32_t x = ((((int32_t)(v->tran_rng >> 16) - 32768) * (v->tran >> 8) >> 15) * 5000) >> 13;   /* x4 */
+        loop += (x * (int32_t)v->tran_into) >> 10;
+        {
+            /* at least one unit a sample (x256): a plain multiply stalls a
+             * small amount for ever (it held 528 of 32767 and hissed on) */
+            int32_t d = (int32_t)(((uint64_t)(uint32_t)v->tran * (65536U - v->tran_decay)) >> 16);
+            v->tran -= d ? d : 1;
+        }
+        v->tran_lp += ((x - v->tran_lp) * v->band_hi) >> 15;
+        v->tran_bp += ((v->tran_lp - v->tran_bp) * v->band_lo) >> 15;
+        v->rad = v->tran_lp - v->tran_bp;
+    } else if (v->tran_lp || v->tran_bp) {
+        v->tran = 0;
+        v->tran_lp -= (v->tran_lp * v->band_hi) >> 15;
+        v->tran_bp += ((v->tran_lp - v->tran_bp) * v->band_lo) >> 15;
+        v->rad = v->tran_lp - v->tran_bp;
+        if (v->tran_lp > -8 && v->tran_lp < 8 && v->tran_bp > -8 && v->tran_bp < 8)
+            v->tran_lp = v->tran_bp = v->rad = 0;
+    } else {
+        v->rad = 0;
     }
     v->delay[v->write] = (int16_t)clamp16(loop);
     v->write = (v->write + 1U) & v->dmask;
@@ -2231,7 +2448,9 @@ static void render_voices(uint32_t mask, unsigned n, unsigned side)
             const int32_t gain_q15 = voice_sample(v);
             if (!v->active) break;
             ++cnt[f];
-            int32_t amp = (v->out * v->env >> 15);
+            /* the attack's noise is heard from its first sample, not after
+             * the envelope's rise */
+            int32_t amp = (v->out * v->env >> 15) + v->rad;
             amp = (amp * gain_q15) >> 15;
             /* velocity on an even dB line (orch_cc_tables.inc), then the
              * part's volume x expression x dynamics at this sample */
@@ -2325,6 +2544,25 @@ void orch_render_q23(int32_t *out, unsigned frames)
 }
 
 /* ----------------------------------------------------------- inspection */
+#ifdef FM1_HOST_TEST
+int orch_test_voice(unsigned part, struct orch_test_voice *out)
+{
+    for (unsigned i = 0; i < ORCH_MAX_VOICES; ++i) {
+        const voice_t *v = &voices[i];
+        if (!v->active || v->part != part) continue;
+        out->len_q16 = v->len_q16;
+        out->target_q16 = v->len_target_q16;
+        out->read_q16 = v->c_len;
+        out->tran = v->tran;
+        out->rad = v->rad;
+        out->vib_amt = v->vib_amt;
+        out->strike_left = v->strike_left;
+        return 0;
+    }
+    return -1;
+}
+#endif
+
 
 #ifdef FM1_HOST_TEST
 int32_t orch_test_expression_q15(void)

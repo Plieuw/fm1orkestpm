@@ -59,7 +59,7 @@ value, 0 the shortest or least, and 127 the longest or most.
 | CC77 vibrato depth | the part's LFO depth; above 64 it also turns pitch on | 64 = the part's own (0) |
 | CC78 vibrato delay | | 0..5 s, log |
 | RPN 0 (CC101/100 = 0/0, CC6, CC96/97) | pitch bend range | 0..24 semitones |
-| CC14 | articulation in 12 equal zones of about 11 values: auto, portamento, legato, détaché, martelé, staccato, spiccato, pizzicato, flageolet, tasto, ponticello, col legno (XG has no articulation controller) | |
+| CC14 | articulation in 13 equal zones of about 10 values: auto, portamento, legato, détaché, martelé, staccato, spiccato, pizzicato, flageolet, tasto, ponticello, col legno, tremolo (bowed, rolled, flutter-tongued or sung, by the instrument; XG has no articulation controller) | |
 | CC15 | players per part 1..4 (no XG meaning) | |
 
 ## Effect sends

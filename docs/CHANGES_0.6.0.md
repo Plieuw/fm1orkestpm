@@ -308,3 +308,66 @@ changes from one sample to the next. So:
   resonators: the next modelling step, after the audio block has been timed
   on the PI32v2.
 - Audio-block time and panel drawing time on the FM-1 itself.
+
+## 0.7.2: vibrato, glide, tremolo and attacks, as measured
+
+Himalia's methods (`Plieuw/himalias`), with each instrument's own
+measurements, in `app/orch_gesture.c` (one table row per instrument, the
+sources beside it).
+
+- **Vibrato.** The note starts straight: 0.22 of the time between notes
+  (40..180 ms, each note a little different, half again at a phrase start).
+  Then the vibrato grows over about 1.1 × that time, a little slower and
+  narrower at first. Every cycle has its own rate (±4 %) and width (±15 %).
+  The first move is upward. The shape has a touch of the second harmonic
+  and sits a few cents flat. While a finger slides, it nearly stops.
+  - Rates: violin 6.6, viola 6.3, cello 6.0, bass 5.6 Hz; extent ±12..16
+    cents (Seashore, Geringer). Flute about 5 Hz and mostly loudness
+    (Fletcher). Oboe and bassoon narrow; clarinet and horn none. Voices
+    5.5..8 Hz and wider, narrower in a choir. The vibraphone's motor is
+    loudness only.
+  - Depth follows velocity (0.55..1), the phrase's wish from the adaptive
+    playing, and the register (+8 % an octave above C3).
+- **Glide.** An S-curve (smoothstep), timed by the interval^0.6:
+  - strings: a finger drop 12 ms inside the hand, a shift 95 ms × (interval
+    / 12)^0.6, portamento 216 ms × that (at least 30 ms); longer for a
+    longer reach (viola 1.08, cello 1.2, bass 1.35);
+  - keys, valves, the trombone's slide and voices each their own way;
+  - a section moves ×0.75 and no two players alike (±15 %);
+  - never more than a third of the time between notes.
+- **Tremolo**, a new articulation (CC14 now has 13 zones, the panel's ART
+  list ends with TREM):
+  - bowed strings: 11..17 strokes a second by velocity, the bow's pressure
+    a clipped triangle with a little scratch at each turn;
+  - mallets and timpani: a roll, struck again 10..15 times a second,
+    alternating 108 / 94 % in strength, slower on low drums;
+  - winds and brass: flutter-tongue (a 22..26 Hz trill on the air);
+  - choir: a trillo.
+- **Attacks.** A burst of noise at the start: rosin, breath, a reed's edge,
+  lips, or a mallet's contact, each band-passed its own way. Its amount
+  follows the articulation and dynamics (0.47..1.17 × by velocity, ±15 %
+  random). It dies away in the measured order: double reeds fastest, then
+  clarinet, brass, strings, flute slowest (Luce & Clark 1965). Part goes
+  into the string or bore and part is heard directly. Pizzicato and col
+  legno get a bright snap. A legato change gets a fifth of it, and a bow
+  change at release a little scratch. The noise has its own generator, so
+  it does not shift the player's random choices.
+- **Brass** starts a few cents flat and is on the note within about 100 ms.
+- **Fixes on the way:**
+  - The slow followers (vibrato warm-up and depth, per-cycle jitter, brass
+    scoop) stalled when a block was short: with one sample at a time the
+    vibrato's warm-up stuck at 0.75. They now always move at least one step.
+  - The attack noise is kept ×256 inside, so a slow decay keeps its shape
+    instead of falling one unit a sample.
+- **Tested** (`test_gestures`):
+  - a violin A4 is straight for its first 30 ms, then vibrates at 5..8.5 Hz
+    over 10..50 cents; a clarinet stays straight;
+  - a violin portamento up a fifth takes 100..230 ms from 10 to 90 %;
+  - a marimba roll strikes 10..16 times in a second;
+  - a violin's attack noise is gone by 0.3 s, and a flute's lasts more than
+    twice an oboe's;
+  - a trumpet starts at least 8 cents flat and reaches the note.
+
+  The engine still renders bit for bit the same on one core and two (also
+  under ThreadSanitizer). Bench: 36..52 ns per voice-sample, 1.2..1.4 % of
+  real time on the host.

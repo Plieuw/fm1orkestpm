@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Host tests for the engine: routing, families, instruments, release, Q23. */
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include "orch_engine.h"
@@ -290,6 +291,154 @@ static void test_sixteen_voices(void)
     CHECK(orch_active_voices() == 16U);       /* 8 low on long, 8 high on short */
     const double e1 = inst_period(ORCH_INST_DOUBLE_BASS, 28U, 1020U, 1120U);
     CHECK(e1 > 1070.4 * 0.996 && e1 < 1070.4 * 1.004);
+    orch_init();
+}
+
+/* render one sample at a time and look at part 0's voice */
+static int voice_now(struct orch_test_voice *tv)
+{
+    memset(block, 0, sizeof block);
+    orch_render_q23(block, 1U);
+    return orch_test_voice(0U, tv);
+}
+
+/* cents of a loop length against a reference (longer = flatter) */
+static double cents_of(uint32_t len, uint32_t ref)
+{
+    return 1200.0 * log2((double)ref / (double)len);
+}
+
+/* The gestures of orch_gesture.c, as measured (Himalia's methods, the
+ * orchestra's numbers). */
+static void test_gestures(void)
+{
+    struct orch_test_voice tv;
+
+    /* vibrato, violin A4 at velocity 100: straight for the first 40 ms,
+     * then 5.5-8 Hz (measured 6.6 for the violin) and an extent of 15-50
+     * cents; the clarinet stays straight */
+    orch_init();
+    orch_engine_set_instrument(0U, ORCH_INST_VIOLIN);
+    orch_engine_set_player_cap(0U, 1U);
+    midi(0x90U, 69U, 100U);
+    double lo = 1e9, hi = -1e9, early = 0.0, sum = 0.0;
+    static double third[44100];
+    uint32_t ref = 0U;
+    for (unsigned n = 0; n < 3U * 44100U; ++n) {
+        if (voice_now(&tv) != 0) break;
+        if (n < 1323U && tv.vib_amt > early) early = tv.vib_amt;   /* 30 ms */
+        if (n == 4410U) ref = tv.read_q16;       /* the bow has found the note */
+        if (!ref) continue;
+        const double c = cents_of(tv.read_q16, ref);
+        if (n >= 2U * 44100U) {                  /* the third second: settled */
+            if (c < lo) lo = c;
+            if (c > hi) hi = c;
+            third[n - 2U * 44100U] = c;
+            sum += c;
+        }
+    }
+    /* upward passes through the centre, with 2 cents of hysteresis */
+    unsigned crossings = 0U;
+    int below = 1;
+    for (unsigned n = 0; n < 44100U; ++n) {
+        const double d = third[n] - sum / 44100.0;
+        if (below && d > 2.0) { ++crossings; below = 0; }
+        else if (!below && d < -2.0) below = 1;
+    }
+    const double rate = crossings;               /* cycles in one second */
+    CHECK(early == 0.0);                         /* straight for the first 30 ms */
+    CHECK(rate > 5.0 && rate < 8.5);
+    CHECK(hi - lo > 10.0 && hi - lo < 50.0);   /* +-12..16 c at full wish */
+    orch_init();
+    orch_engine_set_instrument(0U, ORCH_INST_CLARINET);
+    orch_engine_set_player_cap(0U, 1U);
+    midi(0x90U, 69U, 100U);
+    lo = 1e9; hi = -1e9; ref = 0U;
+    for (unsigned n = 0; n < 2U * 44100U; ++n) {
+        if (voice_now(&tv) != 0) break;
+        if (!ref) ref = tv.len_q16;
+        const double c = cents_of(tv.len_q16, ref);
+        if (n > 44100U) { if (c < lo) lo = c; if (c > hi) hi = c; }
+    }
+    CHECK(hi - lo < 1.0);
+
+    /* the glide: a violin portamento up a fifth, an S-curve whose 10-90 %
+     * part takes about 216 ms x (7/12)^0.6 = 156 ms (100..230 ms) */
+    orch_init();
+    orch_engine_set_instrument(0U, ORCH_INST_VIOLIN);
+    orch_engine_set_player_cap(0U, 1U);
+    orch_engine_set_articulation(0U, ORCH_ART_PORTAMENTO);
+    midi(0x90U, 60U, 100U);
+    render(120U);
+    midi(0x90U, 67U, 100U);                       /* tied: the first still held */
+    midi(0x80U, 60U, 0U);
+    unsigned t10 = 0U, t90 = 0U;
+    uint32_t from = 0U;
+    for (unsigned n = 0; n < 44100U; ++n) {
+        if (voice_now(&tv) != 0) break;
+        if (!from) from = tv.len_q16;
+        if (from == tv.target_q16) continue;
+        const double done = ((double)from - tv.len_q16) / ((double)from - tv.target_q16);
+        if (!t10 && done >= 0.1) t10 = n;
+        if (!t90 && done >= 0.9) t90 = n;
+    }
+    CHECK(t90 > t10);
+    CHECK((t90 - t10) > 4410U && (t90 - t10) < 10143U);
+
+    /* a marimba roll (TREMOLO) at C5: struck again 10-15 times a second
+     * while the key is held */
+    orch_init();
+    orch_engine_set_instrument(0U, ORCH_INST_MARIMBA);
+    orch_engine_set_player_cap(0U, 1U);
+    orch_engine_set_articulation(0U, ORCH_ART_TREMOLO);
+    midi(0x90U, 72U, 100U);
+    unsigned strikes = 0U;
+    uint16_t last = 0U;
+    for (unsigned n = 0; n < 44100U; ++n) {
+        if (voice_now(&tv) != 0) break;
+        if (tv.strike_left > last + 8U) ++strikes;
+        last = tv.strike_left;
+    }
+    CHECK(strikes >= 10U && strikes <= 16U);
+
+    /* the attack's noise ends: a violin's scratch is gone well inside 0.3 s,
+     * and a flute's breath lasts longer than an oboe's reed (Luce & Clark) */
+    orch_init();
+    orch_engine_set_instrument(0U, ORCH_INST_VIOLIN);
+    orch_engine_set_player_cap(0U, 1U);
+    midi(0x90U, 69U, 100U);
+    render(104U);
+    CHECK(orch_test_voice(0U, &tv) == 0 && tv.tran == 0 && tv.rad == 0);
+    unsigned half_time[2] = { 0U, 0U };
+    static const uint8_t wind[2] = { ORCH_INST_FLUTE, ORCH_INST_OBOE };
+    for (unsigned k = 0; k < 2U; ++k) {
+        orch_init();
+        orch_engine_set_instrument(0U, wind[k]);
+        orch_engine_set_player_cap(0U, 1U);
+        midi(0x90U, 69U, 100U);
+        int32_t first = 0;
+        for (unsigned n = 0; n < 44100U; ++n) {
+            if (voice_now(&tv) != 0) break;
+            if (!first) first = tv.tran;   /* x256 inside the engine */
+            if (first && tv.tran * 2 < first) { half_time[k] = n; break; }
+        }
+    }
+    CHECK(half_time[1] > 0U && half_time[0] > half_time[1] * 2U);
+
+    /* a trumpet starts a few cents flat and is on the note within 100 ms */
+    orch_init();
+    orch_engine_set_instrument(0U, ORCH_INST_TRUMPET);
+    orch_engine_set_player_cap(0U, 1U);
+    midi(0x90U, 67U, 100U);
+    double first_c = 0.0, later_c = 99.0;
+    ref = 0U;
+    for (unsigned n = 0; n < 4410U; ++n) {
+        if (voice_now(&tv) != 0) break;
+        const uint32_t goal = tv.target_q16;
+        if (n == 64U) first_c = cents_of(tv.read_q16, goal);
+        if (n == 4409U) later_c = cents_of(tv.read_q16, goal);
+    }
+    CHECK(first_c - later_c < -8.0);           /* flat at first */
     orch_init();
 }
 
@@ -1170,6 +1319,7 @@ int main(void)
     test_no_zipper();
     test_new_instruments();
     test_sixteen_voices();
+    test_gestures();
     test_routing();
     test_eight_part_routing();
     test_repeated_same_pitch_note_off_fifo();

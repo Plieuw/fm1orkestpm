@@ -231,7 +231,7 @@ static const char *art_name(unsigned a)
 {
     static const char *const names[ORCH_ART_COUNT] = {
         "AUTO", "PORTA", "LEGATO", "DETACHE", "MARTELE", "STACC", "SPICC",
-        "PIZZ", "FLAGEO", "TASTO", "PONTI", "LEGNO"
+        "PIZZ", "FLAGEO", "TASTO", "PONTI", "LEGNO", "TREM"
     };
     return a < ORCH_ART_COUNT ? names[a] : "?";
 }

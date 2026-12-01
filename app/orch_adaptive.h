@@ -31,6 +31,7 @@ enum orch_artic {
     ORCH_ART_TASTO,
     ORCH_ART_PONTICELLO,
     ORCH_ART_COL_LEGNO,
+    ORCH_ART_TREMOLO,      /* 0.7.2: bowed tremolo, roll, flutter, trillo */
     ORCH_ART_COUNT
 };
 
