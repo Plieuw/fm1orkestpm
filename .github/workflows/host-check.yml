@@ -199,3 +199,60 @@ jobs:
             fm1-orchestral-0.7.3-beta.fwsc felucca.bin \
             fm1-orchestral-0.7.3-beta-ble.fwsc felucca-ble.bin \
             SHA256SUMS orchestral-target-build.log orchestral-target-build-ble.log
+
+  # The installer site (GitHub Pages), as HAWK CHUA has one: HAWK's own
+  # Web MIDI installer page (pinned), with this firmware's name and words,
+  # one page per package, plus the browser build. One-time setup:
+  # Settings > Pages > Source: "GitHub Actions", and let the github-pages
+  # environment deploy from beta/* branches.
+  site:
+    needs: [host-compile, hawk-target-build]
+    if: github.event_name == 'push' && startsWith(github.ref_name, 'beta/0.6')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout the fm1-core SDK
+        uses: actions/checkout@v4
+        with:
+          repository: rgrvmusic/fm1-core
+          path: fm1-core
+      - name: Checkout HAWK CHUA's installer (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: Plieuw/hawk-chua
+          ref: 84230e13bb4f2aabfdeacd73228677cd412202d6
+          path: hawk-web
+      - uses: actions/download-artifact@v4
+        with:
+          name: fm1-orchestral-0.7.3-beta
+          path: pkg
+      - uses: actions/download-artifact@v4
+        with:
+          name: fm1-orchestral-0.7.3-beta-ble
+          path: pkg-ble
+      - name: Build the browser version
+        run: |
+          pip install -q ziglang==0.13.0
+          FM1_CORE="$PWD/fm1-core" sh web/emu/build.sh
+      - name: Make the site
+        env:
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          python3 tools/make_site.py hawk-web 0.7.3-beta site \
+            pkg/build/hawk-chua.fwsc pkg-ble/build/hawk-chua.fwsc
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  pages:
+    needs: site
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4

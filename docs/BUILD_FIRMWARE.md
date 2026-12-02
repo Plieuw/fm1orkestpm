@@ -141,3 +141,17 @@ revision and nothing else.
 - HAWK's own document (`docs/BLE-MIDI-FELUCCA.md` on that branch) says the
   RF analog start-up has not been validated on an FM-1. Neither has this
   package. Keep the stable package at hand; UBOOT recovery is unchanged.
+
+## The installer site
+
+`tools/make_site.py` makes a site like HAWK CHUA's: HAWK's Web MIDI
+installer page (`web/index_pkg.html`, pinned at 84230e1) with this
+firmware's name and words, one installer per package
+(`webapp/installer/`, `webapp/installer-ble/`), a page to choose between
+them, the packages in `firmware/` with the licence texts, and the browser
+build in `webapp/try/`. Install in Chrome or Edge on a computer, the FM-1 on
+a USB data cable. CI (`site`, `pages`) publishes it to GitHub Pages on every
+beta push; Pages must be set once to "GitHub Actions" in the repository's
+settings.
+
+    python3 tools/make_site.py HAWK_DIR VERSION OUT STABLE.fwsc [BLE.fwsc]
